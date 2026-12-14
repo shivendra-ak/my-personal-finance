@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Money Ledger: Personal Finance</title>
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;800&display=swap" rel="stylesheet">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+<style>
+:root{--bg:#eef2f4;--card:#fff;--ink:#102a32;--mut:#566b73;--line:#dbe4e7;--acc:#0b6e69;--on:#fff;--good:#137a4b;--warn:#a86200;--bad:#bd2f45;color-scheme:light}
+:root[data-theme=dark]{--bg:#0b1a1f;--card:#12262d;--ink:#e8f2f3;--mut:#96adb4;--line:#254048;--acc:#4fd0c4;--on:#08201e;--good:#5ddc9b;--warn:#ffbd59;--bad:#ff8294;color-scheme:dark}
+*{box-sizing:border-box;margin:0}[hidden]{display:none!important}
+body{background:var(--bg);color:var(--ink);font:15px/1.5 Manrope,system-ui,sans-serif}
+.wrap{max-width:1040px;margin:auto;padding:16px}
+header,.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}header{justify-content:space-between}
+h1{font-size:1.5rem;font-weight:800}h2{font-size:1rem;margin-bottom:8px}
+button,input,select{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:8px 12px;max-width:100%}
+button{cursor:pointer}.pri,nav [aria-pressed=true]{background:var(--acc);color:var(--on);border-color:var(--acc)}
+nav{display:flex;gap:6px;overflow-x:auto;padding:12px 0}
+.grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));margin-bottom:12px}
+.wide{grid-template-columns:repeat(auto-fit,minmax(min(100%,400px),1fr))}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px;min-width:0;margin-bottom:12px}.grid .card{margin:0}
+.stat b{display:block;font-size:1.4rem;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+small,.mut{color:var(--mut)}.income{color:var(--good)}.expense{color:var(--bad)}
+.item{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px 0;border-top:1px solid var(--line)}.item>div{flex:1;min-width:160px}
+progress{width:100%;height:8px;accent-color:var(--good)}progress.w{accent-color:var(--warn)}progress.b{accent-color:var(--bad)}
+.chart{position:relative;height:240px}
+dialog{margin:auto;width:min(92vw,400px);border:0;border-radius:16px;padding:20px;background:var(--card);color:var(--ink)}
+dialog::backdrop{background:#0008}
+form label{display:grid;gap:4px;margin-bottom:10px;font-size:.85rem}
+#auth{max-width:380px;margin:10vh auto}
+#msg{position:fixed;bottom:16px;left:16px;right:16px;max-width:420px;margin:auto;background:var(--ink);color:var(--card);padding:12px;border-radius:12px;z-index:9}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <section id="auth" class="card" hidden>
+    <h1>Money Ledger</h1><p class="mut">Sign in to your finances.</p><br>
+    <form id="login">
+      <label>Email<input type="email" name="email" required autocomplete="email"></label>
+      <label>Password<input type="password" name="password" minlength="8" required autocomplete="current-password"></label>
+      <div class="row"><button class="pri" value="in">Sign in</button><button value="up">Create account</button></div>
+    </form>
+  </section>
+  <div id="app" hidden>
+    <header>
+      <div><h1>Money Ledger</h1><small id="mode"></small></div>
+      <div class="row"><input type="month" id="month" aria-label="Month"><button id="theme">Theme</button><button class="pri" id="add">Add transaction</button></div>
+    </header>
+    <nav id="nav"></nav>
+    <main id="view"></main>
+  </div>
+</div>
+<dialog id="dlg"></dialog>
+<div id="msg" role="status" hidden></div>
+<script>
+// Paste your Supabase Project URL and anon (public) key. Never paste the service_role key.
+// Left empty, the app stores data only in this browser, with no login.
+const SUPABASE_URL = '';
+const SUPABASE_KEY = '';
+
+const $ = s => document.querySelector(s);
+const TABLES = ['transactions','budgets','goals','recurring','settings'];
+const CATS = {
+  income: ['Salary','Freelancing','Business','Investments','Rental Income','Other Income'],
+  expense: ['Food','Groceries','Rent','Electricity','Internet','Insurance','Transportation','Shopping','Entertainment','Healthcare','Education','Travel','EMI / Loans','Subscriptions','Other Expenses']
+};
+const METHODS = ['UPI','Cash','Card','Bank Transfer'];
+const sb = SUPABASE_URL && SUPABASE_KEY ? supabase.createClient(SUPABASE_URL, SUPABASE_KEY) : null;
+let data = {}, tab = 'Dashboard', charts = [], filters = { q:'', type:'', method:'', from:'', to:'' };
+
+const pad = n => String(n).padStart(2,'0');
+const iso = d => `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;
+const today = () => iso(new Date());
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const sum = (a, k='amount') => a.reduce((s,x) => s + Math.round(x[k]*100), 0) / 100; // add in paise
+const cur = () => data.settings?.[0]?.currency || 'INR';
+const money = n => new Intl.NumberFormat('en-IN', { style:'currency', currency:cur() }).format(n);
+const month = () => $('#month').value || today().slice(0,7);
+const inMonth = (m = month()) => data.transactions.filter(t => t.date.startsWith(m));
+const of = (list, type) => list.filter(t => t.type === type);
+const byCat = list => Object.entries(list.reduce((o,t) => (o[t.category] = sum([{amount:o[t.category]||0}, t]), o), {})).sort((a,b) => b[1]-a[1]);
+const shift = (m, n) => { const [y,mo] = m.split('-').map(Number); return iso(new Date(y, mo-1+n, 1)).slice(0,7); };
+function toast(text) { const el = $('#msg'); el.textContent = text; el.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => el.hidden = true, 4000); }
+
+// Storage: Supabase when configured, otherwise this browser
+const check = r => { if (r.error) throw r.error; return r.data; };
+const local = () => JSON.parse(localStorage.getItem('ledger') || '{}');
+const keep = d => localStorage.setItem('ledger', JSON.stringify(d));
+async function load() {
+  for (const t of TABLES) {
+    if (!sb) { data[t] = local()[t] || []; continue; }
+    const rows = [];
+    for (let i = 0; ; i += 1000) {
+      const page = check(await sb.from(t).select('*').order('id').range(i, i+999));
+      rows.push(...page);
+      if (page.length < 1000) break;
+    }
+    data[t] = rows;
+  }
+}
+async function save(t, row) {
+  if (sb) {
+    const { id, user_id, ...body } = row;
+    check(id ? await sb.from(t).update(body).eq('id', id) : await sb.from(t).insert(body));
+  } else {
+    const d = local(); d[t] ||= [];
+    const i = d[t].findIndex(x => x.id === row.id);
+    if (i < 0) d[t].push({ ...row, id: Date.now().toString(36) + Math.random().toString(36).slice(2) }); else d[t][i] = row;
+    keep(d);
+  }
+}
+async function del(t, id) {
+  if (sb) check(await sb.from(t).delete().eq('id', id));
+  else { const d = local(); d[t] = d[t].filter(x => x.id !== id); keep(d); }
+}
+// Run a change, then reload so every total matches the database
+async function act(fn) {
+  try { await fn(); await load(); render(); return true; }
+  catch (e) { toast('Could not save: ' + e.message); return false; }
+}
+
+// Recurring: each due date is posted once (also enforced by a unique key in the database)
+function nth(start, freq, n) {
+  const [y,m,d] = start.split('-').map(Number);
+  if (freq === 'daily' || freq === 'weekly') return iso(new Date(y, m-1, d + n*(freq === 'weekly' ? 7 : 1)));
+  const at = m-1 + n*(freq === 'yearly' ? 12 : 1);
+  return iso(new Date(y, at, Math.min(d, new Date(y, at+1, 0).getDate())));
+}
+async function postRecurring() {
+  for (const r of data.recurring) {
+    let last = r.last;
+    for (let n = 0, date; (date = nth(r.start, r.freq, n)) <= today(); n++) {
+      if (r.last && date <= r.last) continue;
+      if (!data.transactions.some(t => t.recurring_id === r.id && t.date === date)) {
+        try { await save('transactions', { type:r.type, amount:r.amount, category:r.category, method:r.method, note:r.note, date, recurring_id:r.id }); }
+        catch (e) { if (e.code !== '23505') throw e; }
+      }
+      last = date;
+    }
+    if (last !== r.last) await save('recurring', { ...r, last });
+  }
+}
+
+// One dialog form used by every add and edit action
+function form(title, fields, values, onSave) {
+  const d = $('#dlg');
+  d.innerHTML = `<form><h2>${title}</h2>${fields.map(([name, label, type, opts]) => {
+    const v = values[name] ?? '';
+    const input = opts ? `<select name="${name}">${opts.map(o => `<option ${o===v?'selected':''}>${o}</option>`).join('')}</select>`
+      : `<input name="${name}" type="${type}" value="${esc(v)}" ${type==='number'?'step="0.01" min="0.01" max="999999999999"':''} ${type==='text'?'maxlength="200"':'required'}>`;
+    return `<label>${label}${input}</label>`;
+  }).join('')}<div class="row"><button class="pri">Save</button><button type="button" id="x">Cancel</button></div></form>`;
+  d.querySelector('#x').onclick = () => d.close();
+  d.querySelector('form').onsubmit = async e => {
+    e.preventDefault();
+    const btn = e.submitter; btn.disabled = true;
+    const out = Object.fromEntries(new FormData(e.target));
+    for (const [name,, type] of fields) if (type === 'number') out[name] = Number(out[name]);
+    if (await act(() => onSave(out))) d.close(); else btn.disabled = false;
+  };
+  d.showModal();
+}
+const base = type => [['amount','Amount','number'],['category','Category','',CATS[type]],['method','Payment method','',METHODS],['note','Description','text']];
+function pickType(next) {
+  const d = $('#dlg');
+  d.innerHTML = '<h2>What are you adding?</h2><div class="row">' + ['expense','income'].map(t => `<button type="button" class="pri" data-kind="${t}">${t}</button>`).join('') + '<button type="button" data-kind="">Cancel</button></div>';
+  d.querySelectorAll('[data-kind]').forEach(b => b.onclick = () => { d.close(); if (b.dataset.kind) next(b.dataset.kind); });
+  d.showModal();
+}
+function editTx(t) {
+  form(`${t.id ? 'Edit' : 'Add'} ${t.type}`, [...base(t.type), ['date','Date','date']], { date:today(), ...t }, v => save('transactions', { ...t, ...v }));
+}
+function editRec(r) {
+  form(`Recurring ${r.type}`, [...base(r.type), ['freq','Repeats','',['monthly','daily','weekly','yearly']], ['start','First date','date']], { start:today(), ...r },
+    async v => { await save('recurring', { last:null, ...r, ...v }); await load(); await postRecurring(); });
+}
+function editBudget(b) {
+  form('Budget for ' + month(), [['category','Category','',['Overall', ...CATS.expense]], ['amount','Monthly limit','number']], b, v => {
+    const old = data.budgets.find(x => x.month === month() && x.category === v.category);
+    return save('budgets', { ...(old || { month:month() }), ...v });
+  });
+}
+const editGoal = g => form('Savings goal', [['name','Name (for example, Emergency fund)','text'],['target','Target amount','number'],['deadline','Deadline','date']], g,
+  v => { if (!v.name.trim()) throw new Error('Enter a goal name'); return save('goals', { saved:0, ...g, ...v }); });
+const addMoney = g => form('Add money to ' + esc(g.name), [['amount','Amount','number']], {}, v => save('goals', { ...g, saved: sum([{amount:g.saved}, v]) }));
+
+const empty = text => `<p class="mut">${text}</p>`;
+const actions = (table, id, extra='') => `<span class="row">${extra}<button data-edit="${table}" data-id="${id}">Edit</button><button data-del="${table}" data-id="${id}">Delete</button></span>`;
+const txRow = t => `<div class="item"><div><b>${esc(t.category)}</b><br><small>${t.date} · ${esc(t.method)}${t.note ? ' · ' + esc(t.note) : ''}</small></div>
+  <b class="${t.type}">${t.type==='income'?'+':'−'}${money(t.amount)}</b>${actions('transactions', t.id)}</div>`;
+const bar = (name, used, limit) => { const p = used/limit*100; return `<div>${esc(name)}: ${money(used)} of ${money(limit)} (${p.toFixed(0)}%)
+  <progress class="${p>=100?'b':p>=80?'w':''}" max="100" value="${Math.min(p,100)}"></progress>
+  ${p>=100 ? '<b class="expense">Budget limit reached</b>' : p>=80 ? '<b style="color:var(--warn)">Over 80% used</b>' : ''}</div>`; };
+function budgetBars() {
+  const spent = of(inMonth(), 'expense');
+  return data.budgets.filter(b => b.month === month()).map(b => `<div class="item"><div>${bar(b.category, sum(spent.filter(t => b.category==='Overall' || t.category===b.category)), Number(b.amount))}</div>${actions('budgets', b.id)}</div>`).join('');
+}
+function insights() {
+  const list = inMonth(), inc = sum(of(list,'income')), ex = of(list,'expense'), spent = sum(ex);
+  if (!ex.length) return empty('Add expenses to see insights.');
+  const now = today().slice(0,7), [y,m] = month().split('-').map(Number), days = new Date(y,m,0).getDate();
+  const passed = month() < now ? days : month() === now ? new Date().getDate() : 0;
+  const out = [];
+  if (passed) out.push(`Average daily spending: ${money(sum(ex.filter(t => t.date <= today()))/passed)}.`);
+  if (month() === now) out.push(`Estimated month-end balance: ${money(inc - Math.max(spent, sum(ex.filter(t => t.date <= today()))/passed*days))}. This is a simple projection from spending so far.`);
+  const [top, amt] = byCat(ex)[0];
+  out.push(`Highest category: ${top}. Cutting it by 10% would save ${money(amt*.1)}.`);
+  const before = Object.fromEntries(byCat(of(inMonth(shift(month(),-1)),'expense')));
+  byCat(ex).filter(([c,v]) => before[c] && v > before[c]*1.25).forEach(([c,v]) => out.push(`${c} is up ${((v/before[c]-1)*100).toFixed(0)}% on last month.`));
+  const extra = sum(ex.filter(t => ['Shopping','Entertainment','Subscriptions'].includes(t.category)));
+  if (extra > spent*.2) out.push(`Shopping, entertainment and subscriptions are ${(extra/spent*100).toFixed(0)}% of spending. Review what you can skip.`);
+  if (inc && (inc-spent)/inc < .2) out.push('You are saving under 20% of income. A category budget can help.');
+  return out.map(x => `<div class="item">${x}</div>`).join('');
+}
+
+const VIEWS = {
+  Dashboard() {
+    const list = inMonth(), inc = sum(of(list,'income')), ex = sum(of(list,'expense'));
+    const past = data.transactions.filter(t => t.date.slice(0,7) <= month() && t.date <= today());
+    const stats = [['Income', money(inc)], ['Expenses', money(ex)], ['Month savings', money(inc-ex)],
+      ['Available balance', money(sum(of(past,'income')) - sum(of(past,'expense')))], ['Savings rate', inc ? ((inc-ex)/inc*100).toFixed(1)+'%' : '—'], ['In savings goals', money(sum(data.goals,'saved'))]];
+    return `<div class="grid">${stats.map(([k,v]) => `<div class="card stat"><small>${k}</small><b>${v}</b></div>`).join('')}</div>
+      <div class="grid wide"><div class="card"><h2>Income vs expenses</h2><div class="chart"><canvas id="trend"></canvas></div></div>
+      <div class="card"><h2>Expenses by category</h2>${ex ? '<div class="chart"><canvas id="pie"></canvas></div>' : empty('No expenses this month.')}</div>
+      <div class="card"><h2>Budget progress</h2>${budgetBars() || empty('Set a limit in Budgets.')}</div>
+      <div class="card"><h2>Smart insights</h2>${insights()}</div></div>
+      <div class="card"><h2>Recent transactions</h2>${[...list].sort((a,b) => b.date.localeCompare(a.date)).slice(0,5).map(txRow).join('') || empty('No transactions this month.')}</div>`;
+  },
+  Transactions() {
+    const f = filters;
+    const list = data.transactions.filter(t => (f.from || f.to ? (!f.from || t.date >= f.from) && (!f.to || t.date <= f.to) : t.date.startsWith(month()))
+      && (!f.type || t.type===f.type) && (!f.method || t.method===f.method) && (t.category+' '+t.note).toLowerCase().includes(f.q.toLowerCase()))
+      .sort((a,b) => b.date.localeCompare(a.date));
+    const select = (k, all, opts) => `<select data-f="${k}" aria-label="${all}"><option value="">${all}</option>${opts.map(o => `<option ${f[k]===o?'selected':''}>${o}</option>`).join('')}</select>`;
+    VIEWS.shown = list;
+    return `<div class="card"><div class="row"><input data-f="q" type="search" placeholder="Search" value="${esc(f.q)}">${select('type','All types',['income','expense'])}${select('method','All methods',METHODS)}
+      <label>From <input data-f="from" type="date" value="${f.from}"></label><label>To <input data-f="to" type="date" value="${f.to}"></label><button id="csv">Download CSV</button></div>
+      <p>Income ${money(sum(of(list,'income')))} · Expenses ${money(sum(of(list,'expense')))}</p>${list.map(txRow).join('') || empty('No matching transactions.')}</div>`;
+  },
+  Reports() {
+    const y = month().slice(0,4), year = inMonth(y);
+    const rows = Array.from({length:12}, (_,i) => { const m = `${y}-${pad(i+1)}`, l = inMonth(m), a = sum(of(l,'income')), b = sum(of(l,'expense'));
+      return l.length ? `<div class="item"><div><b>${m}</b></div><span class="income">${money(a)}</span><span class="expense">${money(b)}</span><b>Saved ${money(a-b)}</b></div>` : ''; }).join('');
+    const list = (type) => byCat(of(year,type)).map(([c,v]) => `<div class="item"><div>${c}</div><b>${money(v)}</b></div>`).join('') || empty('Nothing yet.');
+    return `<div class="card"><h2>${y} by month</h2>${rows || empty('No transactions this year.')}</div>
+      <div class="grid wide"><div class="card"><h2>Spending by category</h2>${list('expense')}</div><div class="card"><h2>Income by category</h2>${list('income')}</div></div>
+      <button id="print">Print or save as PDF</button>`;
+  },
+  Budgets: () => `<div class="card"><h2>Budgets for ${month()}</h2><div class="row"><button class="pri" data-new="budgets">Set budget</button><button id="copy">Copy last month</button></div>${budgetBars() || empty('No budgets for this month.')}</div>`,
+  Goals: () => `<div class="card"><h2>Savings goals</h2><button class="pri" data-new="goals">New goal</button>${data.goals.map(g => `<div class="item"><div><b>${esc(g.name)}</b> <small>by ${g.deadline}</small><br>${money(g.saved)} of ${money(g.target)}
+    <progress max="${g.target}" value="${g.saved}"></progress></div>${actions('goals', g.id, `<button data-money="${g.id}">Add money</button>`)}</div>`).join('') || empty('Create your first goal, such as an emergency fund.')}</div>`,
+  Recurring: () => `<div class="card"><h2>Recurring transactions</h2><p class="mut">Due entries are added when you open the app.</p><button class="pri" data-new="recurring">Add recurring</button>
+    ${data.recurring.map(r => `<div class="item"><div><b>${esc(r.category)}</b><br><small>${r.freq} from ${r.start} · ${esc(r.note)}</small></div><b class="${r.type}">${money(r.amount)}</b>${actions('recurring', r.id)}</div>`).join('') || empty('None yet.')}</div>`,
+  Settings: () => `<div class="card"><h2>Settings</h2><div class="row"><label>Currency <select id="currency">${['INR','USD','EUR','GBP','AED'].map(c => `<option ${c===cur()?'selected':''}>${c}</option>`).join('')}</select></label>
+    <button id="backup">Download backup</button>${sb ? '<button id="pass">Change password</button><button id="out">Sign out</button>' : ''}</div></div>`
+};
+
+function download(name, text, type) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+const csvCell = v => `"${String(v ?? '').replace(/^[=+\-@\t\r]/, "'$&").replace(/"/g,'""')}"`;
+
+function render() {
+  $('#nav').innerHTML = Object.keys(VIEWS).filter(k => k !== 'shown').map(k => `<button data-tab="${k}" aria-pressed="${k===tab}">${k}</button>`).join('');
+  charts.forEach(c => c.destroy()); charts = [];
+  $('#view').innerHTML = VIEWS[tab]();
+  if (!window.Chart) return;
+  Chart.defaults.color = getComputedStyle(document.documentElement).getPropertyValue('--mut');
+  const draw = (id, config) => $('#'+id) && charts.push(new Chart($('#'+id), { ...config, options:{ maintainAspectRatio:false } }));
+  const months = [-5,-4,-3,-2,-1,0].map(n => shift(month(), n));
+  draw('trend', { type:'bar', data:{ labels:months, datasets:['income','expense'].map((t,i) => ({ label:t, data:months.map(m => sum(of(inMonth(m),t))), backgroundColor:['#1f9d74','#e0607a'][i] })) } });
+  const cats = byCat(of(inMonth(),'expense'));
+  draw('pie', { type:'doughnut', data:{ labels:cats.map(c => c[0]), datasets:[{ data:cats.map(c => c[1]), backgroundColor:cats.map((_,i) => `hsl(${i*67%360} 55% 52%)`) }] } });
+}
+
+document.addEventListener('click', async e => {
+  const b = e.target.closest('button'); if (!b) return;
+  const { tab:t, edit, del:gone, id, new:make, money:goal } = b.dataset;
+  const editors = { transactions:editTx, budgets:editBudget, goals:editGoal, recurring:editRec };
+  if (t) { tab = t; render(); }
+  else if (b.id === 'add') pickType(type => editTx({ type }));
+  else if (make === 'recurring') pickType(type => editRec({ type }));
+  else if (make) editors[make]({});
+  else if (edit) editors[edit](data[edit].find(x => x.id === id));
+  else if (gone) { if (confirm('Delete this item?')) act(() => del(gone, id)); }
+  else if (goal) addMoney(data.goals.find(g => g.id === goal));
+  else if (b.id === 'copy') act(async () => {
+    const have = data.budgets.filter(x => x.month === month()).map(x => x.category);
+    const prev = data.budgets.filter(x => x.month === shift(month(),-1) && !have.includes(x.category));
+    if (!prev.length) return toast('Nothing new to copy.');
+    for (const p of prev) await save('budgets', { month:month(), category:p.category, amount:p.amount });
+  });
+  else if (b.id === 'csv') download('transactions.csv', '\ufeff' + [['date','type','category','amount','method','note'], ...VIEWS.shown.map(x => [x.date,x.type,x.category,x.amount,x.method,x.note])].map(r => r.map(csvCell).join(',')).join('\n'), 'text/csv');
+  else if (b.id === 'backup') download('ledger-backup.json', JSON.stringify(data, null, 2), 'application/json');
+  else if (b.id === 'print') print();
+  else if (b.id === 'pass') form('Change password', [['password','New password (8+ characters)','password']], {}, async v => {
+    if (v.password.length < 8) throw new Error('Use at least 8 characters');
+    check(await sb.auth.updateUser(v)); toast('Password changed.');
+  });
+  else if (b.id === 'out') { await sb.auth.signOut(); location.reload(); }
+  else if (b.id === 'theme') { setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); render(); }
+});
+document.addEventListener('change', e => {
+  const k = e.target.dataset.f;
+  if (k) { filters[k] = e.target.value; render(); }
+  else if (e.target.id === 'month') render();
+  else if (e.target.id === 'currency') act(() => save('settings', { ...data.settings[0], currency:e.target.value }));
+});
+function setTheme(t) { document.documentElement.dataset.theme = t; try { localStorage.setItem('ledger-theme', t); } catch {} }
+
+async function start() {
+  $('#auth').hidden = true; $('#app').hidden = false;
+  $('#mode').textContent = sb ? 'Synced to your account' : 'Device-only mode: no login, data stays in this browser';
+  $('#view').innerHTML = empty('Loading…');
+  try { await load(); await postRecurring(); await load(); render(); }
+  catch (e) { $('#view').innerHTML = empty('Could not load your data: ' + esc(e.message)); }
+}
+$('#login').onsubmit = async e => {
+  e.preventDefault();
+  const creds = Object.fromEntries(new FormData(e.target));
+  const r = e.submitter.value === 'up' ? await sb.auth.signUp(creds) : await sb.auth.signInWithPassword(creds);
+  if (r.error) toast(r.error.message);
+  else if (r.data.session) start();
+  else toast('Check your email to confirm your account, then sign in.');
+};
+$('#month').value = today().slice(0,7);
+let saved; try { saved = localStorage.getItem('ledger-theme'); } catch {}
+setTheme(saved || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
+if (!sb) start(); else sb.auth.getSession().then(({ data:{ session } }) => session ? start() : $('#auth').hidden = false);
+</script>
+</body>
+</html>
