@@ -31,6 +31,9 @@ form label{display:grid;gap:4px;margin-bottom:10px;font-size:.85rem}
 #auth{max-width:380px;margin:10vh auto}
 #msg{position:fixed;bottom:16px;left:16px;right:16px;max-width:420px;margin:auto;background:var(--ink);color:var(--card);padding:12px;border-radius:12px;z-index:9}
 </style>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/exceljs/4.4.0/exceljs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/jspdf@3.0.3/dist/jspdf.umd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/jspdf-autotable@3.8.4/dist/jspdf.plugin.autotable.min.js"></script>
 </head>
 <body>
 <div class="wrap">
@@ -65,7 +68,7 @@ const CATS = {
   income: ['Salary','Freelancing','Business','Investments','Rental Income','Other Income'],
   expense: ['Food','Groceries','Rent','Electricity','Internet','Insurance','Transportation','Shopping','Entertainment','Healthcare','Education','Travel','EMI / Loans','Subscriptions','Other Expenses']
 };
-const METHODS = ['UPI','Cash','Card','Bank Transfer'];
+const METHODS = ['UPI','Cash','Debit Card','Credit Card','Bank Transfer','Card','Other'];
 const sb = SUPABASE_URL && SUPABASE_KEY ? supabase.createClient(SUPABASE_URL, SUPABASE_KEY) : null;
 let data = {}, tab = 'Dashboard', charts = [], filters = { q:'', type:'', method:'', from:'', to:'' };
 
@@ -169,7 +172,7 @@ function pickType(next) {
   d.showModal();
 }
 function editTx(t) {
-  form(`${t.id ? 'Edit' : 'Add'} ${t.type}`, [...base(t.type), ['date','Date','date']], { date:today(), ...t }, v => save('transactions', { ...t, ...v }));
+  form(`${t.id ? 'Edit' : 'Add'} ${t.type}`, [...base(t.type), ['subcategory','Subcategory (optional)','text'], ['account','Account or wallet (optional)','text'], ['date','Date','date']], { date:today(), ...t }, v => save('transactions', { ...t, ...v }));
 }
 function editRec(r) {
   form(`Recurring ${r.type}`, [...base(r.type), ['freq','Repeats','',['monthly','daily','weekly','yearly']], ['start','First date','date']], { start:today(), ...r },
@@ -255,6 +258,195 @@ const VIEWS = {
   Settings: () => `<div class="card"><h2>Settings</h2><div class="row"><label>Currency <select id="currency">${['INR','USD','EUR','GBP','AED'].map(c => `<option ${c===cur()?'selected':''}>${c}</option>`).join('')}</select></label>
     <button id="backup">Download backup</button>${sb ? '<button id="pass">Change password</button><button id="out">Sign out</button>' : ''}</div></div>`
 };
+
+// ---- Monthly reports ----
+const monthRange = m => { const [y,mo] = m.split('-').map(Number); return { from:m+'-01', to:iso(new Date(y,mo,0)) }; };
+let range = null, limit = 10000;
+const FIXED = ['Rent','EMI / Loans','Insurance','Subscriptions','Internet'];
+const addDays = (s,n) => { const [y,m,d] = s.split('-').map(Number); return iso(new Date(y,m-1,d+n)); };
+const days = (from,to) => { const a = []; for (let d = from; d <= to; d = addDays(d,1)) a.push(d); return a; };
+const dmy = s => s.split('-').reverse().join('-');
+const net = l => sum([{amount:sum(of(l,'income'))}, {amount:-sum(of(l,'expense'))}]);
+const between = (from,to) => data.transactions.filter(t => t.date >= from && t.date <= to).sort((a,b) => a.date.localeCompare(b.date));
+
+function report() {
+  const { from, to } = range, tx = between(from,to), inc = of(tx,'income'), exp = of(tx,'expense');
+  const all = days(from,to), opening = net(data.transactions.filter(t => t.date < from));
+  const whole = from.endsWith('-01') && addDays(to,1).endsWith('-01');
+  let pFrom = addDays(from,-all.length);
+  if (whole) { const n = (+to.slice(0,4) - +from.slice(0,4))*12 + +to.slice(5,7) - +from.slice(5,7) + 1; pFrom = shift(from.slice(0,7),-n)+'-01'; }
+  const prev = sum(of(between(pFrom, addDays(from,-1)),'expense'));
+  const months = [...new Set(all.map(d => d.slice(0,7)))];
+  const budgets = data.budgets.filter(b => months.includes(b.month));
+  const cats = [...new Set([...exp.map(t => t.category), ...budgets.map(b => b.category)])].filter(c => c !== 'Overall')
+    .map(c => ({ name:c, spent:sum(exp.filter(t => t.category===c)), budget:sum(budgets.filter(b => b.category===c)) })).sort((a,b) => b.spent-a.spent);
+  const daily = all.map(date => ({ date, inc:sum(inc.filter(t => t.date===date)), exp:sum(exp.filter(t => t.date===date)) }));
+  const income = sum(inc), expense = sum(exp), top = [...exp].sort((a,b) => b.amount-a.amount);
+  const peak = daily.reduce((a,b) => b.exp > a.exp ? b : a, daily[0]);
+  return { from, to, tx, inc, exp, opening, income, expense, net:net(tx), closing:sum([{amount:opening},{amount:net(tx)}]), prev, cats, daily, top, peak,
+    fixed:sum(exp.filter(t => FIXED.includes(t.category))), recurring:exp.filter(t => t.recurring_id), large:exp.filter(t => +t.amount > limit) };
+}
+const pct = (a,b) => b ? (a/b*100).toFixed(1)+'%' : '—';
+const kpis = r => [['Opening balance',money(r.opening)],['Total income',money(r.income)],['Total expenses',money(r.expense)],['Net savings',money(r.net)],['Closing balance',money(r.closing)],
+  ['Savings rate',pct(r.net,r.income)],['Expense ratio',pct(r.expense,r.income)],['Transactions',r.tx.length],['Average daily expense',money(r.expense/r.daily.length)],
+  ['Highest expense',money(r.top[0]?.amount||0)],['Top category',r.expense ? r.cats[0].name : '—'],['Highest spending day',r.expense ? dmy(r.peak.date) : '—'],
+  ['Expenses vs previous period', r.prev ? `${r.expense>=r.prev?'Up':'Down'} ${Math.abs((r.expense/r.prev-1)*100).toFixed(1)}%` : 'No earlier data'],['Fixed expenses',money(r.fixed)],['Variable expenses',money(r.expense-r.fixed)]];
+function preview() {
+  const r = report(), rows = l => l.map(t => `<div class="item"><div>${dmy(t.date)} · ${esc(t.category)}<br><small>${esc(t.note)}</small></div><b class="${t.type}">${money(t.amount)}</b></div>`).join('') || empty('None in this period.');
+  const card = (h,body) => `<div class="card"><h2>${h}</h2>${body}</div>`;
+  return `<div class="grid">${kpis(r).map(([k,v]) => `<div class="card stat"><small>${k}</small><b>${v}</b></div>`).join('')}</div>
+    <div class="grid wide">${card('Categories and budgets', r.cats.map(c => `<div class="item"><div>${esc(c.name)}</div><span>${money(c.spent)}${c.budget ? ` of ${money(c.budget)} (${pct(c.spent,c.budget)})` : ''}</span></div>`).join('') || empty('No expenses.'))}
+    ${card('Top 10 expenses', rows(r.top.slice(0,10)))}${card('Recurring expenses', rows(r.recurring))}${card('Above your limit', rows(r.large))}</div>${card(`All transactions (${r.tx.length})`, rows(r.tx))}`;
+}
+VIEWS['Monthly Reports'] = () => {
+  range ||= monthRange(month());
+  return `<div class="card"><div class="row"><label>Month <input type="month" id="rmonth" value="${range.from.slice(0,7)}"></label>
+    <label>From <input type="date" id="rfrom" value="${range.from}"></label><label>To <input type="date" id="rto" value="${range.to}"></label><button id="ryear">Full year</button>
+    <label>Highlight above <input type="number" id="rlimit" min="0" value="${limit}"></label></div>
+    <div class="row"><button class="pri" data-export="full">Download Complete Excel Report (.xlsx)</button><button data-export="tx">Download Transactions Only (.xlsx)</button><button data-export="pdf">Download Monthly Financial Statement (.pdf)</button></div></div>${preview()}`;
+};
+
+function chartImage(type, labels, values) {
+  const c = document.createElement('canvas'); c.width = 600; c.height = 320;
+  const chart = new Chart(c, { type, data:{ labels, datasets:[{ label:'Amount', data:values, backgroundColor:labels.map((_,i) => `hsl(${170+i*67} 55% 45%)`) }] }, options:{ responsive:false, animation:false } });
+  const url = c.toDataURL(); chart.destroy(); return url;
+}
+async function workbook(full) {
+  const r = report(), wb = new ExcelJS.Workbook();
+  const inr = cur()==='INR' ? '"₹"#,##0.00;[Red]-"₹"#,##0.00' : `"${cur()} "#,##0.00`;
+  const date = s => new Date(s+'T00:00:00Z'), F = (formula, result) => ({ formula, result });
+  const fill = argb => ({ type:'pattern', pattern:'solid', fgColor:{ argb }, bgColor:{ argb } });
+  const head = row => { row.font = { bold:true, color:{ argb:'FFFFFFFF' } }; row.eachCell(c => c.fill = fill('FF0B6E69')); };
+  function sheet(name, cols, rows) {
+    const s = wb.addWorksheet(name, { views:[{ state:'frozen', ySplit:1 }], pageSetup:{ orientation:'landscape', fitToPage:true, fitToHeight:0 } });
+    head(s.addRow(cols)); rows.forEach(x => s.addRow(x));
+    s.autoFilter = { from:{ row:1, column:1 }, to:{ row:Math.max(rows.length+1,1), column:cols.length } };
+    return s;
+  }
+  const total = (s, label, cols) => {
+    const end = Math.max(s.rowCount,2), row = s.addRow([label]);
+    for (const [col,result] of cols) { const c = row.getCell(col); c.value = F(`SUM(${col}2:${col}${end})`, result); c.numFmt = inr; }
+    row.font = { bold:true }; row.eachCell(c => c.fill = fill('FFDDEEEE'));
+  };
+  const n = r.tx.length, end = Math.max(n+1,2);
+  const col = c => `'All Transactions'!$${c}$2:$${c}$${end}`;
+  const rowOf = new Map(r.tx.map((t,i) => [t,i+2]));
+  const ref = (t,c,value) => F(`'All Transactions'!${c}${rowOf.get(t)}`, value);
+  const summary = full ? wb.addWorksheet('Monthly Summary', { views:[{ state:'frozen', ySplit:1 }] }) : null;
+
+  const all = sheet('All Transactions', ['Transaction ID','Date','Description','Type','Category','Subcategory','Payment Method','Account','Income','Expense','Notes','Cost Type','Recurring'],
+    r.tx.map(t => [t.id, date(t.date), t.note||t.category, t.type==='income'?'Income':'Expense', t.category, t.subcategory||'', t.method, t.account||'',
+      t.type==='income'?+t.amount:null, t.type==='expense'?+t.amount:null, t.note||'', t.type==='expense'?(FIXED.includes(t.category)?'Fixed':'Variable'):'', t.recurring_id?'Yes':'No']));
+  all.getColumn(2).numFmt = 'dd-mm-yyyy'; [9,10].forEach(i => all.getColumn(i).numFmt = inr);
+  r.tx.forEach((t,i) => all.getCell(i+2, t.type==='income'?9:10).font = { color:{ argb:t.type==='income'?'FF137A4B':'FFBD2F45' } });
+  total(all, 'Total', [['I',r.income],['J',r.expense]]);
+
+  if (full) {
+    const income = sheet('Income Report', ['Date','Category','Source','Payment Method','Amount'],
+      r.inc.map(t => [ref(t,'B',date(t.date)), ref(t,'E',t.category), ref(t,'C',t.note||t.category), ref(t,'G',t.method), ref(t,'I',+t.amount)]));
+    income.getColumn(1).numFmt = 'dd-mm-yyyy'; income.getColumn(5).numFmt = inr; total(income,'Total income',[['E',r.income]]);
+    const spend = sheet('Expense Report', ['Date','Description','Category','Subcategory','Payment Method','Account','Amount','Notes'],
+      r.exp.map(t => [ref(t,'B',date(t.date)), ref(t,'C',t.note||t.category), ref(t,'E',t.category), ref(t,'F',t.subcategory||''), ref(t,'G',t.method), ref(t,'H',t.account||''), ref(t,'J',+t.amount), ref(t,'K',t.note||'')]));
+    spend.getColumn(1).numFmt = 'dd-mm-yyyy'; spend.getColumn(7).numFmt = inr; total(spend,'Total expenses',[['G',r.expense]]);
+    const byName = (s, title, type, amountCol, list) => {
+      s.addRow([]); head(s.addRow([title,'Amount']));
+      byCat(list).forEach(([name,v]) => { const row = s.addRow([name]); row.getCell(2).value = F(`SUMIFS(${col(amountCol)},${col('E')},A${row.number},${col('D')},"${type}")`, v); row.getCell(2).numFmt = inr; });
+    };
+    byName(income,'Income by category','Income','I',r.inc); byName(spend,'Expenses by category','Expense','J',r.exp);
+
+    const analysis = sheet('Category Analysis', ['Category','Total Spent','% of Expenses','Monthly Budget','Actual Spending','Remaining Budget','Utilization %'],
+      r.cats.map((c,i) => { const x = i+2; return [c.name, F(`SUMIFS(${col('J')},${col('E')},A${x})`,c.spent), F(`IF(SUM(${col('J')})=0,0,B${x}/SUM(${col('J')}))`, r.expense?c.spent/r.expense:0),
+        c.budget, F(`B${x}`,c.spent), F(`IF(D${x}=0,"No budget",D${x}-E${x})`, c.budget?c.budget-c.spent:'No budget'), F(`IF(D${x}=0,0,E${x}/D${x})`, c.budget?c.spent/c.budget:0)]; }));
+    [2,4,5,6].forEach(i => analysis.getColumn(i).numFmt = inr); [3,7].forEach(i => analysis.getColumn(i).numFmt = '0.0%');
+    const cEnd = Math.max(r.cats.length+1,2);
+    analysis.addConditionalFormatting({ ref:`G2:G${cEnd}`, rules:[{ type:'expression', priority:1, formulae:['$G2>=1'], style:{ fill:fill('FFF8C7CE') } }, { type:'expression', priority:2, formulae:['$G2>=0.8'], style:{ fill:fill('FFFFE7A8') } }] });
+    const overall = sum(data.budgets.filter(b => b.category==='Overall' && b.month>=r.from.slice(0,7) && b.month<=r.to.slice(0,7)));
+
+    let balance = r.opening;
+    const daily = sheet('Daily Summary', ['Date','Opening Balance','Daily Income','Daily Expenses','Net Cash Flow','Closing Balance'],
+      r.daily.map((d,i) => { const x = i+2, open = balance; balance = sum([{amount:open},{amount:d.inc},{amount:-d.exp}]);
+        return [date(d.date), i ? F(`F${x-1}`,open) : open, F(`SUMIFS(${col('I')},${col('B')},A${x})`,d.inc), F(`SUMIFS(${col('J')},${col('B')},A${x})`,d.exp), F(`C${x}-D${x}`, sum([{amount:d.inc},{amount:-d.exp}])), F(`B${x}+E${x}`,balance)]; }));
+    daily.getColumn(1).numFmt = 'dd-mm-yyyy'; [2,3,4,5,6].forEach(i => daily.getColumn(i).numFmt = inr);
+
+    const names = [...new Set(['Cash','UPI','Debit Card','Credit Card','Bank Transfer','Card','Other', ...r.exp.map(t => t.method)])];
+    const pay = sheet('Payment Methods', ['Payment Method','Expense Count','Total Spent'], names.map((m,i) => { const x = i+2, l = r.exp.filter(t => t.method===m);
+      return [m, F(`COUNTIFS(${col('G')},A${x},${col('D')},"Expense")`,l.length), F(`SUMIFS(${col('J')},${col('G')},A${x})`,sum(l))]; }));
+    pay.getColumn(3).numFmt = inr; total(pay,'Total',[['C',r.expense]]);
+
+    const extra = sheet('Highlights', ['Section','Date','Category','Description','Amount'],
+      [['Top 10',r.top.slice(0,10)],['Recurring',r.recurring],['Above limit',r.large]].flatMap(([label,l]) => l.map(t => [label, ref(t,'B',date(t.date)), ref(t,'E',t.category), ref(t,'C',t.note||t.category), ref(t,'J',+t.amount)])));
+    extra.getColumn(2).numFmt = 'dd-mm-yyyy'; extra.getColumn(5).numFmt = inr;
+
+    head(summary.addRow(['Financial Statement', `${dmy(r.from)} to ${dmy(r.to)}`]));
+    const add = (label, value, fmt) => { const c = summary.addRow([label,value]).getCell(2); if (fmt) c.numFmt = fmt; c.font = { bold:true, size:13 }; c.fill = fill('FFEFF6F6'); };
+    const dEnd = r.daily.length+1, days_ = `'Daily Summary'!$A$2:$A$${dEnd}`, spent = `'Daily Summary'!$D$2:$D$${dEnd}`, A = `'Category Analysis'!`;
+    add('Opening Balance', r.opening, inr);                                   // row 2
+    add('Total Income', F(`SUM(${col('I')})`,r.income), inr);                // 3
+    add('Total Expenses', F(`SUM(${col('J')})`,r.expense), inr);             // 4
+    add('Net Savings', F('B3-B4',r.net), inr);                               // 5
+    add('Closing Balance', F('B2+B3-B4',r.closing), inr);                    // 6
+    add('Savings Rate', F('IF(B3=0,0,B5/B3)', r.income?r.net/r.income:0), '0.0%');
+    add('Expense Ratio', F('IF(B3=0,0,B4/B3)', r.income?r.expense/r.income:0), '0.0%');
+    add('Total Transactions', F(`COUNTA(${col('A')})`,n));
+    add('Average Daily Expenses', F(`B4/${r.daily.length}`, r.expense/r.daily.length), inr);
+    add('Highest Single Expense', F(`MAX(${col('J')})`, +(r.top[0]?.amount||0)), inr);
+    add('Highest Spending Category', F(`IF(B4=0,"-",INDEX(${A}$A$2:$A$${cEnd},MATCH(MAX(${A}$B$2:$B$${cEnd}),${A}$B$2:$B$${cEnd},0)))`, r.expense?r.cats[0].name:'-'));
+    add('Highest Spending Day', F(`IF(B4=0,"-",INDEX(${days_},MATCH(MAX(${spent}),${spent},0)))`, r.expense?date(r.peak.date):'-'), 'dd-mm-yyyy');
+    add('Previous Period Expenses', r.prev, inr);                            // 14
+    add('Expense Change', F('IF(B14=0,"n/a",B4/B14-1)', r.prev?r.expense/r.prev-1:'n/a'), '+0.0%;-0.0%');
+    add('Fixed Expenses', F(`SUMIFS(${col('J')},${col('L')},"Fixed")`,r.fixed), inr);
+    add('Variable Expenses', F(`SUMIFS(${col('J')},${col('L')},"Variable")`,r.expense-r.fixed), inr);
+    add('Overall Budget', overall, inr);                                     // 18
+    add('Remaining Budget', F('IF(B18=0,"No budget",B18-B4)', overall?overall-r.expense:'No budget'), inr);
+    add('Highlight Threshold', limit, inr);                                  // 20
+    summary.addConditionalFormatting({ ref:'B5', rules:[{ type:'expression', priority:1, formulae:['$B$5<0'], style:{ fill:fill('FFF8C7CE') } }] });
+    summary.addConditionalFormatting({ ref:'B19', rules:[{ type:'expression', priority:2, formulae:['AND($B$18>0,$B$4>$B$18)'], style:{ fill:fill('FFF8C7CE') } }] });
+    all.addConditionalFormatting({ ref:`J2:J${end}`, rules:[{ type:'expression', priority:1, formulae:[`J2>'Monthly Summary'!$B$20`], style:{ fill:fill('FFFFE7A8') } }] });
+    const picture = (s, type, labels, values, c, row) => s.addImage(wb.addImage({ base64:chartImage(type,labels,values), extension:'png' }), { tl:{ col:c, row }, ext:{ width:520, height:277 } });
+    if (window.Chart) {
+      picture(summary,'bar',['Income','Expenses','Savings'],[r.income,r.expense,r.net],3,1);
+      if (r.expense) picture(analysis,'doughnut',r.exp.length?byCat(r.exp).map(c => c[0]):[],byCat(r.exp).map(c => c[1]),8,1);
+    }
+  }
+  wb.eachSheet(s => s.columns.forEach(c => { let w = 14; c.eachCell(x => { const v = x.value?.result ?? x.value; w = Math.max(w, v instanceof Date ? 14 : String(v ?? '').length+4); }); c.width = Math.min(w,45); }));
+  return wb;
+}
+function statement() {
+  const r = report(), doc = new jspdf.jsPDF();
+  // Built-in PDF fonts have no rupee sign, so amounts use the currency code
+  const m = v => cur()+' '+Number(v).toLocaleString('en-IN',{ minimumFractionDigits:2, maximumFractionDigits:2 });
+  doc.setFontSize(16); doc.text('Monthly Financial Statement', 14, 16); doc.setFontSize(10); doc.text(`${dmy(r.from)} to ${dmy(r.to)}`, 14, 23);
+  const table = (head, body) => doc.autoTable({ head:[head], body, startY:doc.lastAutoTable ? doc.lastAutoTable.finalY+8 : 28, headStyles:{ fillColor:[11,110,105] } });
+  table(['Summary','Amount'], [['Opening balance',m(r.opening)],['Total income',m(r.income)],['Total expenses',m(r.expense)],['Net savings',m(r.net)],['Closing balance',m(r.closing)],['Savings rate',pct(r.net,r.income).replace('—','n/a')]]);
+  table(['Category','Spent','Budget'], r.cats.map(c => [c.name, m(c.spent), c.budget ? m(c.budget) : '-']));
+  table(['Date','Category','Notes','Income','Expense'], r.tx.map(t => [dmy(t.date), t.category, t.note||'', t.type==='income'?m(t.amount):'', t.type==='expense'?m(t.amount):'']));
+  return doc;
+}
+async function exportReport(kind) {
+  try {
+    await load(); // export the latest database records
+    const name = `finance-${range.from}-to-${range.to}`;
+    if (kind === 'pdf') return statement().save(name+'.pdf');
+    const buffer = await (await workbook(kind === 'full')).xlsx.writeBuffer();
+    download(`${name}${kind==='tx'?'-transactions':''}.xlsx`, buffer, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  } catch (e) { toast('Could not create the report: ' + e.message); }
+}
+document.addEventListener('click', e => {
+  const kind = e.target.dataset?.export;
+  if (kind) exportReport(kind);
+  else if (e.target.id === 'ryear') { const y = range.from.slice(0,4); range = { from:y+'-01-01', to:y+'-12-31' }; render(); }
+});
+document.addEventListener('change', e => {
+  const { id, value } = e.target;
+  if (id === 'rmonth' && value) range = monthRange(value);
+  else if ((id === 'rfrom' || id === 'rto') && value) {
+    const next = { ...range, [id.slice(1)]:value };
+    if (next.from > next.to) return toast('"From" must be on or before "To".');
+    range = next;
+  } else if (id === 'rlimit') limit = Math.max(0, Number(value) || 0);
+  else return;
+  render();
+});
 
 function download(name, text, type) {
   const a = document.createElement('a');
