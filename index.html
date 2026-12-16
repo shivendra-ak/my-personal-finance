@@ -30,6 +30,9 @@ dialog::backdrop{background:#0008}
 form label{display:grid;gap:4px;margin-bottom:10px;font-size:.85rem}
 #auth{max-width:380px;margin:10vh auto}
 #msg{position:fixed;bottom:16px;left:16px;right:16px;max-width:420px;margin:auto;background:var(--ink);color:var(--card);padding:12px;border-radius:12px;z-index:9}
+.link{background:none;border:0;color:var(--acc);padding:4px 0;text-decoration:underline}
+body[data-role=viewer] :is(#add,[data-edit],[data-del],[data-new],[data-money],#copy,#currency){display:none!important}
+body[data-role=staff] :is([data-edit=budgets],[data-del=budgets],[data-new=budgets],[data-edit=goals],[data-del=goals],[data-new=goals],[data-money],#copy,#currency){display:none!important}
 </style>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/exceljs/4.4.0/exceljs.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/jspdf@3.0.3/dist/jspdf.umd.min.js"></script>
@@ -38,17 +41,22 @@ form label{display:grid;gap:4px;margin-bottom:10px;font-size:.85rem}
 <body>
 <div class="wrap">
   <section id="auth" class="card" hidden>
-    <h1>Money Ledger</h1><p class="mut">Sign in to your finances.</p><br>
-    <form id="login">
-      <label>Email<input type="email" name="email" required autocomplete="email"></label>
-      <label>Password<input type="password" name="password" minlength="8" required autocomplete="current-password"></label>
-      <div class="row"><button class="pri" value="in">Sign in</button><button value="up">Create account</button></div>
+    <h1>Money Ledger</h1><p class="mut" id="atitle"></p><br>
+    <form id="login" novalidate>
+      <label id="lid">Username or email<input name="id" autocomplete="username" maxlength="120"></label>
+      <label id="lemail" hidden>Email<input type="email" name="email" autocomplete="email" maxlength="120"></label>
+      <label id="luser" hidden>Username<input name="username" autocomplete="username" maxlength="20" placeholder="letters, numbers, _"></label>
+      <label id="lpass">Password<span class="row"><input type="password" name="password" style="flex:1" maxlength="72"><button type="button" id="peek" aria-pressed="false">Show</button></span></label>
+      <label id="lrem" class="row"><input type="checkbox" name="remember" checked> Remember me on this device</label>
+      <p id="aerr" role="alert" hidden></p>
+      <div class="row"><button class="pri" id="asubmit">Sign in</button></div>
+      <p class="row" id="alinks"></p>
     </form>
   </section>
   <div id="app" hidden>
     <header>
       <div><h1>Money Ledger</h1><small id="mode"></small></div>
-      <div class="row"><input type="month" id="month" aria-label="Month"><button id="theme">Theme</button><button class="pri" id="add">Add transaction</button></div>
+      <div class="row"><span class="mut" id="who"></span><button id="signout" hidden>Sign out</button><input type="month" id="month" aria-label="Month"><button id="theme">Theme</button><button class="pri" id="add">Add transaction</button></div>
     </header>
     <nav id="nav"></nav>
     <main id="view"></main>
@@ -69,7 +77,11 @@ const CATS = {
   expense: ['Food','Groceries','Rent','Electricity','Internet','Insurance','Transportation','Shopping','Entertainment','Healthcare','Education','Travel','EMI / Loans','Subscriptions','Other Expenses']
 };
 const METHODS = ['UPI','Cash','Debit Card','Credit Card','Bank Transfer','Card','Other'];
-const sb = SUPABASE_URL && SUPABASE_KEY ? supabase.createClient(SUPABASE_URL, SUPABASE_KEY) : null;
+// "Remember me" keeps the session across browser restarts; otherwise it ends when the tab closes
+const remembered = () => localStorage.getItem('ledger-remember') !== '0';
+const store = { getItem:k => sessionStorage.getItem(k) ?? localStorage.getItem(k), setItem:(k,v) => (remembered() ? localStorage : sessionStorage).setItem(k,v),
+  removeItem:k => { sessionStorage.removeItem(k); localStorage.removeItem(k); } };
+const sb = SUPABASE_URL && SUPABASE_KEY ? supabase.createClient(SUPABASE_URL, SUPABASE_KEY, { auth:{ storage:store, persistSession:true, autoRefreshToken:true, detectSessionInUrl:true } }) : null;
 let data = {}, tab = 'Dashboard', charts = [], filters = { q:'', type:'', method:'', from:'', to:'' };
 
 const pad = n => String(n).padStart(2,'0');
@@ -456,7 +468,7 @@ function download(name, text, type) {
 const csvCell = v => `"${String(v ?? '').replace(/^[=+\-@\t\r]/, "'$&").replace(/"/g,'""')}"`;
 
 function render() {
-  $('#nav').innerHTML = Object.keys(VIEWS).filter(k => k !== 'shown').map(k => `<button data-tab="${k}" aria-pressed="${k===tab}">${k}</button>`).join('');
+  $('#nav').innerHTML = Object.keys(VIEWS).filter(k => k !== 'shown' && (k !== 'Admin' || me?.role === 'admin')).map(k => `<button data-tab="${k}" aria-pressed="${k===tab}">${k}</button>`).join('');
   charts.forEach(c => c.destroy()); charts = [];
   $('#view').innerHTML = VIEWS[tab]();
   if (!window.Chart) return;
@@ -472,7 +484,7 @@ document.addEventListener('click', async e => {
   const b = e.target.closest('button'); if (!b) return;
   const { tab:t, edit, del:gone, id, new:make, money:goal } = b.dataset;
   const editors = { transactions:editTx, budgets:editBudget, goals:editGoal, recurring:editRec };
-  if (t) { tab = t; render(); }
+  if (t) { tab = t; if (t === 'Admin') await loadAdmin(); render(); }
   else if (b.id === 'add') pickType(type => editTx({ type }));
   else if (make === 'recurring') pickType(type => editRec({ type }));
   else if (make) editors[make]({});
@@ -492,7 +504,7 @@ document.addEventListener('click', async e => {
     if (v.password.length < 8) throw new Error('Use at least 8 characters');
     check(await sb.auth.updateUser(v)); toast('Password changed.');
   });
-  else if (b.id === 'out') { await sb.auth.signOut(); location.reload(); }
+  else if (b.id === 'out' || b.id === 'signout') { await sb.auth.signOut(); location.reload(); }
   else if (b.id === 'theme') { setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); render(); }
 });
 document.addEventListener('change', e => {
@@ -503,25 +515,133 @@ document.addEventListener('change', e => {
 });
 function setTheme(t) { document.documentElement.dataset.theme = t; try { localStorage.setItem('ledger-theme', t); } catch {} }
 
+// ---- Authentication: Supabase Auth hashes passwords (bcrypt) and issues the sessions ----
+let me = null, mode = 'in', recovering = location.hash.includes('type=recovery'), IDLE_MINUTES = 30, idleTimer;
+const MODES = {
+  in:{ title:'Sign in to your finances.', btn:'Sign in', show:['lid','lpass','lrem'], links:[['up','Create account'],['forgot','Forgot password?']] },
+  up:{ title:'Create your account (invitation required).', btn:'Create account', show:['lemail','luser','lpass'], links:[['in','Back to sign in']] },
+  forgot:{ title:'We will email you a reset link.', btn:'Send reset link', show:['lemail'], links:[['in','Back to sign in']] },
+  reset:{ title:'Choose a new password.', btn:'Save new password', show:['lpass'], links:[] }
+};
+const authErr = (text, good) => { const e = $('#aerr'); e.textContent = text; e.hidden = !text; e.className = good ? 'income' : 'expense'; };
+function setMode(m) {
+  mode = m; const c = MODES[m];
+  $('#atitle').textContent = c.title; $('#asubmit').textContent = c.btn; authErr('');
+  ['lid','lemail','luser','lpass','lrem'].forEach(id => $('#'+id).hidden = !c.show.includes(id));
+  $('#lpass input').autocomplete = m === 'in' ? 'current-password' : 'new-password';
+  $('#alinks').innerHTML = c.links.map(([k,t]) => `<button type="button" class="link" data-mode="${k}">${t}</button>`).join('');
+}
+const gate = text => { $('#app').hidden = true; $('#auth').hidden = false; setMode('in'); authErr(text); };
+const strong = p => p.length >= 10 && /[a-z]/i.test(p) && /\d/.test(p);
+const lockout = () => JSON.parse(localStorage.getItem('ledger-lock') || '{"n":0,"until":0}');
+function failed() { // client-side delay after repeated failures; Supabase also rate-limits on the server
+  const l = lockout(); l.n++;
+  if (l.n >= 5) l.until = Date.now() + Math.min(900000, 30000 * 2 ** (l.n - 5));
+  localStorage.setItem('ledger-lock', JSON.stringify(l));
+}
+async function authSubmit(e) {
+  e.preventDefault();
+  const f = Object.fromEntries(new FormData(e.target)), btn = $('#asubmit');
+  const email = (f.email || '').trim(), username = (f.username || '').trim().toLowerCase();
+  authErr('');
+  const bad = mode === 'in' ? (!f.id.trim() ? 'Enter your username or email.' : !f.password ? 'Enter your password.' : '')
+    : mode === 'up' ? (!/^\S+@\S+\.\S+$/.test(email) ? 'Enter a valid email address.' : !/^[a-z0-9_]{3,20}$/.test(username) ? 'Username: 3-20 letters, numbers or underscores.' : !strong(f.password) ? 'Password needs 10+ characters with letters and numbers.' : '')
+    : mode === 'forgot' ? (!/^\S+@\S+\.\S+$/.test(email) ? 'Enter a valid email address.' : '')
+    : (!strong(f.password) ? 'Password needs 10+ characters with letters and numbers.' : '');
+  if (bad) return authErr(bad);
+  btn.disabled = true;
+  try {
+    if (mode === 'in') {
+      const l = lockout(), wait = Math.ceil((l.until - Date.now()) / 1000);
+      if (wait > 0) return authErr(`Too many failed attempts. Try again in ${wait} seconds.`);
+      let login = f.id.trim();
+      if (!login.includes('@')) login = (await sb.rpc('login_email', { u:login.toLowerCase() })).data || 'unknown@invalid.local';
+      localStorage.setItem('ledger-remember', f.remember ? '1' : '0');
+      const r = await sb.auth.signInWithPassword({ email:login, password:f.password });
+      if (r.error) { failed(); return authErr(r.error.status === 429 ? 'Too many attempts. Please wait and try again.' : 'Incorrect username/email or password.'); }
+      localStorage.removeItem('ledger-lock'); await enter();
+    } else if (mode === 'up') {
+      const r = await sb.auth.signUp({ email, password:f.password, options:{ data:{ username }, emailRedirectTo:location.origin + location.pathname } });
+      if (r.error) authErr(/database/i.test(r.error.message) ? 'Registration failed. Registration is by invitation only, and usernames must be unique.' : r.error.message);
+      else if (r.data.session) await enter(); else { setMode('in'); authErr('Check your email to confirm your account, then sign in.', true); }
+    } else if (mode === 'forgot') {
+      await sb.auth.resetPasswordForEmail(email, { redirectTo:location.origin + location.pathname });
+      setMode('in'); authErr('If that email has an account, a reset link is on its way.', true);
+    } else {
+      const r = await sb.auth.updateUser({ password:f.password });
+      if (r.error) return authErr(r.error.message);
+      recovering = false; history.replaceState(null, '', location.pathname); toast('Password updated.'); await enter();
+    }
+  } catch (err) { authErr('Something went wrong. Please try again.'); }
+  finally { btn.disabled = false; }
+}
+async function enter() {
+  const { data:{ session } } = await sb.auth.getSession();
+  const r = await sb.from('profiles').select('*').eq('id', session.user.id).maybeSingle();
+  me = r.data;
+  if (r.error || !me) { await sb.auth.signOut(); return gate('This account is not set up yet. Run supabase-auth-setup.sql, then sign in again.'); }
+  if (!me.active) { await sb.auth.signOut(); return gate('This account is deactivated. Contact an administrator.'); }
+  document.body.dataset.role = me.role; $('#who').textContent = `${me.username} (${me.role})`; $('#signout').hidden = false;
+  sb.rpc('touch_login'); watchIdle(); await start();
+}
+function watchIdle() {
+  const reset = () => { clearTimeout(idleTimer); idleTimer = setTimeout(async () => {
+    await sb.auth.signOut(); sessionStorage.setItem('ledger-msg', `Signed out after ${IDLE_MINUTES} minutes of inactivity.`); location.reload(); }, IDLE_MINUTES * 60000); };
+  ['click','keydown','pointerdown'].forEach(ev => addEventListener(ev, reset, { passive:true })); reset();
+}
+
+// ---- Admin ----
+let admin = { users:[], invites:[], events:[] };
+async function loadAdmin() {
+  try {
+    admin.users = check(await sb.from('profiles').select('*').order('created_at'));
+    admin.invites = check(await sb.from('invites').select('*').order('created_at'));
+    admin.events = check(await sb.from('login_events').select('user_id,at').order('at', { ascending:false }).limit(30));
+  } catch (e) { toast(e.message); }
+}
+async function adminAct(fn) { if (!(await act(async () => { await fn(); await loadAdmin(); }))) { await loadAdmin(); render(); } }
+const when = s => s ? new Date(s).toLocaleString('en-IN') : 'Never';
+VIEWS.Admin = () => {
+  const name = id => admin.users.find(u => u.id === id)?.username || 'unknown';
+  return `<div class="card"><h2>Users</h2><button class="pri" id="invite">Invite user</button>
+    ${admin.users.map(u => `<div class="item"><div><b>${esc(u.username)}</b>${u.id===me.id ? ' (you)' : ''}<br><small>${esc(u.email)} · last login ${when(u.last_login)}</small></div>
+      <select data-role-of="${u.id}" aria-label="Role">${['admin','staff','viewer'].map(r => `<option ${r===u.role?'selected':''}>${r}</option>`).join('')}</select>
+      <button data-active-of="${u.id}" data-state="${u.active}">${u.active ? 'Deactivate' : 'Activate'}</button>
+      <button data-reset-for="${esc(u.email)}">Send password reset</button></div>`).join('')}</div>
+    <div class="card"><h2>Pending invitations</h2>${admin.invites.map(i => `<div class="item"><div>${esc(i.email)} <small>as ${i.role}</small></div><button data-revoke="${esc(i.email)}">Revoke</button></div>`).join('') || empty('None.')}</div>
+    <div class="card"><h2>Recent logins</h2>${admin.events.map(v => `<div class="item"><div>${esc(name(v.user_id))}</div><small>${when(v.at)}</small></div>`).join('') || empty('No logins recorded yet.')}</div>`;
+};
+document.addEventListener('click', e => {
+  const d = e.target.dataset;
+  if (d.mode) setMode(d.mode);
+  else if (e.target.id === 'peek') { const i = $('#lpass input'), show = i.type === 'password'; i.type = show ? 'text' : 'password'; e.target.textContent = show ? 'Hide' : 'Show'; e.target.setAttribute('aria-pressed', show); }
+  else if (d.activeOf) adminAct(async () => check(await sb.from('profiles').update({ active:d.state !== 'true' }).eq('id', d.activeOf)));
+  else if (d.resetFor) sb.auth.resetPasswordForEmail(d.resetFor, { redirectTo:location.origin + location.pathname }).then(r => toast(r.error ? r.error.message : 'Reset link emailed to ' + d.resetFor));
+  else if (d.revoke) adminAct(async () => check(await sb.from('invites').delete().eq('email', d.revoke)));
+  else if (e.target.id === 'invite') form('Invite user', [['email','Email','email'],['role','Role','',['staff','viewer','admin']]], {}, async v => { check(await sb.from('invites').insert({ email:v.email.toLowerCase(), role:v.role })); await loadAdmin(); });
+});
+document.addEventListener('change', e => { const id = e.target.dataset.roleOf; if (id) adminAct(async () => check(await sb.from('profiles').update({ role:e.target.value }).eq('id', id))); });
+
 async function start() {
   $('#auth').hidden = true; $('#app').hidden = false;
   $('#mode').textContent = sb ? 'Synced to your account' : 'Device-only mode: no login, data stays in this browser';
   $('#view').innerHTML = empty('Loading…');
-  try { await load(); await postRecurring(); await load(); render(); }
+  try { await load(); if (!sb || me.role !== 'viewer') await postRecurring(); await load(); render(); }
   catch (e) { $('#view').innerHTML = empty('Could not load your data: ' + esc(e.message)); }
 }
-$('#login').onsubmit = async e => {
-  e.preventDefault();
-  const creds = Object.fromEntries(new FormData(e.target));
-  const r = e.submitter.value === 'up' ? await sb.auth.signUp(creds) : await sb.auth.signInWithPassword(creds);
-  if (r.error) toast(r.error.message);
-  else if (r.data.session) start();
-  else toast('Check your email to confirm your account, then sign in.');
-};
+$('#login').onsubmit = authSubmit;
 $('#month').value = today().slice(0,7);
 let saved; try { saved = localStorage.getItem('ledger-theme'); } catch {}
 setTheme(saved || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
-if (!sb) start(); else sb.auth.getSession().then(({ data:{ session } }) => session ? start() : $('#auth').hidden = false);
+if (!sb) start(); else {
+  setMode('in');
+  sb.auth.onAuthStateChange(ev => { if (ev === 'PASSWORD_RECOVERY') { recovering = true; $('#app').hidden = true; $('#auth').hidden = false; setMode('reset'); } });
+  sb.auth.getSession().then(({ data:{ session } }) => {
+    if (session && !recovering) return enter();
+    $('#auth').hidden = false; if (recovering) setMode('reset');
+    const m = sessionStorage.getItem('ledger-msg'); if (m) { sessionStorage.removeItem('ledger-msg'); authErr(m); }
+  });
+}
 </script>
 </body>
 </html>
